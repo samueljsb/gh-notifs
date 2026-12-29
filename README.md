@@ -25,6 +25,11 @@ brew install watch
 I tend to run the tool with `watch` to pull notifications every minute or so and
 give me an (almost) up-to-date view.
 
+If a read fails with a temporary connection error or an HTTP 408, 500, 502,
+503 or 504 response, the tool retries it after one second and then two seconds.
+Authentication failures, rate limits and other errors stop the command immediately.
+After the last attempt the command exits with the GitHub CLI's exit code.
+
 ### CLI
 
 The default output format is for CLI usage:
