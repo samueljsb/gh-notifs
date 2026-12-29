@@ -8,8 +8,11 @@ import json
 import logging
 import logging.config
 import os
+import re
 import shlex
 import subprocess
+import sys
+import time
 from enum import Enum
 from typing import Any
 from typing import Collection
@@ -468,28 +471,55 @@ class FilePrinter:
 # ----------
 
 
-def _gh_api(*query: str, paginate: bool = False) -> Any:
-    if paginate:
-        logger.debug("gh api --paginated %s", shlex.join(query))
-        try:
-            data = subprocess.check_output(
-                ("gh", "api", "--paginate", *query),
-                text=True,
-            )
-        except subprocess.CalledProcessError as exc:
-            logger.exception(exc)
-            raise SystemExit(exc.returncode) from exc
-        else:
-            data = data.replace("][", ",")  # join pages
-    else:
-        logger.debug("gh api %s", shlex.join(query))
-        try:
-            data = subprocess.check_output(("gh", "api", *query), text=True)
-        except subprocess.CalledProcessError as exc:
-            logger.exception(exc)
-            raise SystemExit(exc.returncode) from exc
+_RETRY_DELAYS = (1, 2)
 
-    return json.loads(data)
+
+def _transient_error(stderr: str) -> bool:
+    # gh prints either "gh: HTTP 502" or "gh: Bad Gateway (HTTP 502)".
+    status = re.search(r"\bHTTP (\d{3})\b", stderr)
+    if status:
+        return int(status[1]) in {408, 500, 502, 503, 504}
+
+    stderr = stderr.lower()
+    return any(
+        message in stderr
+        for message in (
+            "error connecting to ",
+            "connection reset by peer",
+            "connection timed out",
+            "i/o timeout",
+            "tls handshake timeout",
+            "context deadline exceeded",
+            "unexpected eof",
+        )
+    )
+
+
+def _retry_delay(attempt: int, exit_code: int, stderr: str) -> int:
+    if exit_code == 1 and attempt < len(_RETRY_DELAYS) and _transient_error(stderr):
+        delay = _RETRY_DELAYS[attempt]
+        logger.warning("Temporary gh api failure, retrying in %ss", delay)
+        return delay
+
+    logger.error("gh api exited with status %s: %s", exit_code, stderr.rstrip())
+    raise SystemExit(exit_code)
+
+
+def _gh_api(*query: str, paginate: bool = False) -> Any:
+    args = ("--paginate", *query) if paginate else query
+    attempt = 0
+    while True:
+        logger.debug("gh api %s", shlex.join(args))
+        result = subprocess.run(("gh", "api", *args), capture_output=True, text=True)
+        if result.returncode == 0:
+            sys.stderr.write(result.stderr)
+            data = result.stdout
+            if paginate:
+                data = data.replace("][", ",")  # join pages
+            return json.loads(data)
+
+        time.sleep(_retry_delay(attempt, result.returncode, result.stderr))
+        attempt += 1
 
 
 def _gh_user() -> User:
@@ -549,26 +579,24 @@ query($orgName: String!, $userLogin: String!) {
 
 
 async def _gh_api_async(*query: str) -> Any:
-    logger.debug("gh api %s", shlex.join(query))
-    proc = await asyncio.create_subprocess_exec(
-        *("gh", "api", *query),
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
-
-    stdout, stderr = await proc.communicate()
-    exit_code = await proc.wait()
-
-    if exit_code:
-        logger.error(
-            "Command %r returned non-zero exit status %s.",
-            ("gh", "api", *query),
-            exit_code,
+    attempt = 0
+    while True:
+        logger.debug("gh api %s", shlex.join(query))
+        proc = await asyncio.create_subprocess_exec(
+            "gh",
+            "api",
+            *query,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
         )
-        logger.error(stderr.decode())
-        raise SystemExit(exit_code)
+        stdout, stderr = await proc.communicate()
+        exit_code = await proc.wait()
+        if not exit_code:
+            return json.loads(stdout)
 
-    return json.loads(stdout.decode())
+        delay = _retry_delay(attempt, exit_code, stderr.decode(errors="replace"))
+        await asyncio.sleep(delay)
+        attempt += 1
 
 
 async def _gh_pr(url: str) -> PR:
